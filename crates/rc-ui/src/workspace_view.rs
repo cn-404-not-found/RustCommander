@@ -4740,7 +4740,7 @@ impl RustCommanderWorkspace {
             .map(|c| (c, pane_cols.column_width(c)))
             .collect();
         let total_cols_w: f32 =
-            8.0 + name_col_w + 6.0 + visible_cols.iter().map(|(_, w)| w + 6.0).sum::<f32>() + 16.0;
+            8.0 + name_col_w + 6.0 + visible_cols.iter().map(|(_, w)| w + 6.0).sum::<f32>() + 8.0;
         let show_ext_col = pane_cols.is_column_visible(ColumnKind::Extension);
         let row_h = self.config.row_height;
         let ui_fs = self.config.ui_font_size;
@@ -5719,7 +5719,7 @@ impl RustCommanderWorkspace {
             .w_full()
             .h(px(header_h))
             .pl(px(8.0))
-            .pr(px(16.0))
+            .pr(px(8.0))
             .overflow_hidden()
             .font_family(list_font.clone())
             .bg(pal.bg_header)
@@ -6518,7 +6518,7 @@ impl RustCommanderWorkspace {
                         .w_full()
                         .h(px(row_h))
                         .pl(px(6.0))
-                        .pr(px(14.0))
+                        .pr(px(6.0))
                         .overflow_hidden()
                         .rounded(px(4.0))
                         .border_2()
@@ -6945,11 +6945,12 @@ impl RustCommanderWorkspace {
             .when_some(marquee_overlay, |d, m| d.child(m));
 
         // Share one horizontal scroll container between header and rows so they stay
-        // pixel-aligned while scrolling; pin the vertical scrollbar to the pane edge.
+        // pixel-aligned while scrolling; place the vertical scrollbar in a dedicated
+        // right-side gutter with `viewport_from_layout()` so wide columns never push
+        // it off-screen or let it steal/overlap row width when scrolling.
         let list_wrap = div()
-            .relative()
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
@@ -6963,7 +6964,7 @@ impl RustCommanderWorkspace {
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .w_full()
+                    .overflow_hidden()
                     .when(!is_drives_view, |d| d.overflow_x_scroll())
                     .child(
                         div()
@@ -6979,15 +6980,27 @@ impl RustCommanderWorkspace {
             )
             .child(
                 div()
-                    .absolute()
-                    .top(px(header_h))
-                    .bottom_0()
-                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
                     .w(px(16.0))
+                    .h_full()
                     .child(
-                        Scrollbar::vertical(&scroll_handle)
-                            .id(SharedString::from(format!("vscroll-{pane:?}")))
-                            .mode(ScrollbarMode::Always),
+                        div()
+                            .w_full()
+                            .h(px(header_h))
+                            .flex_shrink_0()
+                            .bg(pal.bg_header)
+                            .border_b_1()
+                            .border_color(pal.border),
+                    )
+                    .child(
+                        div().relative().flex_1().min_h(px(0.0)).w_full().child(
+                            Scrollbar::vertical(&scroll_handle)
+                                .id(SharedString::from(format!("vscroll-{pane:?}")))
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always),
+                        ),
                     ),
             );
 
@@ -6995,8 +7008,10 @@ impl RustCommanderWorkspace {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.0))
             .min_h(px(0.0))
             .h_full()
+            .overflow_hidden()
             .bg(pal.bg_panel)
             .border_1()
             .border_color(pal.border)
