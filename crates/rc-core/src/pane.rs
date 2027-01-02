@@ -823,8 +823,18 @@ impl PaneTreeModel {
         maximized: Option<PaneId>,
         mut make_pane: impl FnMut(PaneId) -> PaneState,
     ) -> Self {
-        let root = root.sanitize();
-        let resolved_preset = root.detect_preset().unwrap_or(preset);
+        let (root, resolved_preset) = if root.validate() {
+            let mut r = root;
+            r.clamp_ratios();
+            let p = r.detect_preset().unwrap_or(preset);
+            (r, p)
+        } else {
+            tracing::warn!(
+                ?preset,
+                "invalid pane layout tree detected; falling back to configured preset"
+            );
+            (PaneNode::from_preset(preset), preset)
+        };
         let tree_leaves = root.visible_panes();
         for id in &tree_leaves {
             panes.entry(*id).or_insert_with(|| make_pane(*id));
@@ -1525,5 +1535,33 @@ mod tests {
             dirs_first: true,
         });
         assert_eq!(pane.cursor_entry().unwrap().path, e2.path);
+    }
+
+    #[test]
+    fn new_from_layout_rebuilds_corrupt_tree_from_preset() {
+        let corrupt = PaneNode::Split {
+            id: 1,
+            dir: SplitDir::Row,
+            ratio: 0.5,
+            first: Box::new(PaneNode::leaf(PaneId::SLOT_1)),
+            second: Box::new(PaneNode::leaf(PaneId::SLOT_1)),
+        };
+        let model = PaneTreeModel::new_from_layout(
+            BTreeMap::new(),
+            corrupt,
+            LayoutPreset::Quad,
+            PaneId::SLOT_1,
+            None,
+            None,
+            |_id| {
+                PaneState::new(
+                    PaneTabManager::new(VfsPath::Drives),
+                    SortSpec::default(),
+                    false,
+                )
+            },
+        );
+        assert_eq!(model.preset, LayoutPreset::Quad);
+        assert_eq!(model.root.detect_preset(), Some(LayoutPreset::Quad));
     }
 }

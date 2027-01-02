@@ -489,13 +489,23 @@ impl AppConfig {
         tree: &PaneNode,
         maximized: Option<PaneId>,
     ) {
-        let mut sanitized = tree.clone().sanitize();
-        sanitized.clamp_ratios();
+        let valid_tree = if tree.validate() {
+            let mut t = tree.clone();
+            t.clamp_ratios();
+            t
+        } else {
+            PaneNode::from_preset(preset)
+        };
         self.layout_preset = preset;
-        self.layout_tree = sanitized.clone();
-        self.maximized_pane = maximized.filter(|p| sanitized.visible_panes().contains(p));
+        self.layout_tree = valid_tree.clone();
+        self.maximized_pane = maximized.filter(|p| valid_tree.visible_panes().contains(p));
+        let snapshot = if valid_tree.detect_preset() == Some(preset) {
+            valid_tree
+        } else {
+            PaneNode::from_preset(preset)
+        };
         self.layout_preset_trees
-            .insert(preset.as_key().to_string(), sanitized);
+            .insert(preset.as_key().to_string(), snapshot);
     }
 
     pub fn clamp_metrics(&mut self) {
@@ -523,11 +533,17 @@ impl AppConfig {
         dedup_cols(&mut self.right_columns.visible_columns);
         self.left_columns.clamp_widths();
         self.right_columns.clamp_widths();
-        self.layout_tree = self.layout_tree.clone().sanitize();
-        if let Some(detected) = self.layout_tree.detect_preset() {
-            self.layout_preset = detected;
-        } else {
+        if !self.layout_tree.validate() {
+            tracing::warn!(
+                preset = ?self.layout_preset,
+                "invalid pane layout tree detected; rebuilding from configured preset"
+            );
             self.layout_tree = PaneNode::from_preset(self.layout_preset);
+        } else {
+            self.layout_tree.clamp_ratios();
+            if let Some(detected) = self.layout_tree.detect_preset() {
+                self.layout_preset = detected;
+            }
         }
         self.layout_preset_trees.retain(|k, node| {
             let Some(preset) = LayoutPreset::from_key(k) else {
@@ -539,10 +555,12 @@ impl AppConfig {
             node.clamp_ratios();
             true
         });
-        self.layout_preset_trees.insert(
-            self.layout_preset.as_key().to_string(),
-            self.layout_tree.clone(),
-        );
+        if self.layout_tree.detect_preset() == Some(self.layout_preset) {
+            self.layout_preset_trees.insert(
+                self.layout_preset.as_key().to_string(),
+                self.layout_tree.clone(),
+            );
+        }
         if let Some(max_p) = self.maximized_pane {
             if !self.layout_tree.visible_panes().contains(&max_p) {
                 self.maximized_pane = None;
@@ -1457,5 +1475,46 @@ split_ratio = 0.35
         let sub = dir.path().join("a_dir");
         fs::create_dir(&sub).unwrap();
         assert!(atomic_write_toml(&sub, &cfg).is_err());
+    }
+
+    #[test]
+    fn clamp_metrics_preserves_preset_on_corrupt_tree_and_keeps_valid_custom_tree() {
+        let mut cfg = AppConfig {
+            layout_preset: LayoutPreset::Quad,
+            layout_tree: PaneNode::Split {
+                id: 1,
+                dir: SplitDir::Row,
+                ratio: 0.5,
+                first: Box::new(PaneNode::leaf(PaneId::SLOT_1)),
+                second: Box::new(PaneNode::leaf(PaneId::SLOT_1)),
+            },
+            ..AppConfig::default()
+        };
+        cfg.clamp_metrics();
+        assert_eq!(cfg.layout_preset, LayoutPreset::Quad);
+        assert_eq!(cfg.layout_tree.detect_preset(), Some(LayoutPreset::Quad));
+
+        // Valid custom tree (Left1Right2) must not be discarded or poison layout_preset_trees.
+        let custom = PaneNode::split(
+            1,
+            SplitDir::Row,
+            0.4,
+            PaneNode::leaf(PaneId::SLOT_1),
+            PaneNode::split(
+                2,
+                SplitDir::Column,
+                0.5,
+                PaneNode::leaf(PaneId::SLOT_2),
+                PaneNode::leaf(PaneId::SLOT_3),
+            ),
+        );
+        cfg.record_layout_state(LayoutPreset::Quad, &custom, None);
+        cfg.clamp_metrics();
+        assert_eq!(cfg.layout_tree.visible_panes().len(), 3);
+        assert_eq!(
+            cfg.preset_tree_snapshot(LayoutPreset::Quad)
+                .and_then(|t| t.detect_preset()),
+            Some(LayoutPreset::Quad)
+        );
     }
 }

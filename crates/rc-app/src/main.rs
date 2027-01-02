@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use gpui::{
-    px, size, App, AppContext, Bounds, Global, Point, TitlebarOptions, WindowBounds, WindowOptions,
+    px, size, App, AppContext, Bounds, DisplayId, Global, Point, TitlebarOptions, WindowBounds,
+    WindowOptions,
 };
 use gpui_component::Root;
 use rc_core::{
@@ -125,7 +126,7 @@ fn parse_args() -> CliArgs {
     }
 }
 
-fn initial_window_bounds(config: &AppConfig, cx: &App) -> WindowBounds {
+fn initial_window_bounds(config: &AppConfig, cx: &App) -> (WindowBounds, Option<DisplayId>) {
     let geo = config.window_geometry;
     let w = if geo.width.is_finite() {
         geo.width.clamp(640.0, 7680.0)
@@ -139,36 +140,43 @@ fn initial_window_bounds(config: &AppConfig, cx: &App) -> WindowBounds {
     };
     let centered = Bounds::centered(None, size(px(w), px(h)), cx);
 
-    let restore_bounds = if let (Some(x), Some(y)) = (geo.x, geo.y) {
+    let (restore_bounds, display_id) = if let (Some(x), Some(y)) = (geo.x, geo.y) {
         if !x.is_finite() || !y.is_finite() {
-            centered
+            (centered, None)
         } else {
             let candidate = Bounds::new(Point { x: px(x), y: px(y) }, size(px(w), px(h)));
-            let visible = cx.displays().iter().any(|d| {
-                let db = d.bounds();
-                let dx0 = f32::from(db.origin.x);
-                let dy0 = f32::from(db.origin.y);
-                let dx1 = dx0 + f32::from(db.size.width);
-                let dy1 = dy0 + f32::from(db.size.height);
-                let overlap_x = (x + w).min(dx1) - x.max(dx0);
-                let overlap_y = (y + h).min(dy1) - y.max(dy0);
-                overlap_x >= 80.0 && overlap_y >= 60.0
-            });
-            if visible {
-                candidate
+            let best_display = cx
+                .displays()
+                .into_iter()
+                .filter_map(|d| {
+                    let db = d.bounds();
+                    let dx0 = f32::from(db.origin.x);
+                    let dy0 = f32::from(db.origin.y);
+                    let dx1 = dx0 + f32::from(db.size.width);
+                    let dy1 = dy0 + f32::from(db.size.height);
+                    let overlap_x = (x + w).min(dx1) - x.max(dx0);
+                    let overlap_y = (y + h).min(dy1) - y.max(dy0);
+                    (overlap_x >= 80.0 && overlap_y >= 60.0)
+                        .then(|| (overlap_x * overlap_y, d.id()))
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id);
+            if best_display.is_some() {
+                (candidate, best_display)
             } else {
-                centered
+                (centered, None)
             }
         }
     } else {
-        centered
+        (centered, None)
     };
 
-    if config.window_start_mode == WindowStartMode::AlwaysMaximized || geo.maximized {
+    let wb = if config.window_start_mode == WindowStartMode::AlwaysMaximized || geo.maximized {
         WindowBounds::Maximized(restore_bounds)
     } else {
         WindowBounds::Windowed(restore_bounds)
-    }
+    };
+    (wb, display_id)
 }
 
 fn init_portable_logging(paths: &PortablePaths) {
@@ -274,7 +282,7 @@ fn main() {
             let initial_paths_c = initial_paths.clone();
             let rt_h = rt_handle.clone();
 
-            let window_bounds = initial_window_bounds(&config_c, cx);
+            let (window_bounds, display_id) = initial_window_bounds(&config_c, cx);
             let wants_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
             // On macOS, GPUI implements `WindowBounds::Maximized` via an async
             // `[NSWindow zoom:nil]`. Because `zoom:` is a toggle, if the restored frame
@@ -293,6 +301,7 @@ fn main() {
             let start_hidden = cfg!(target_os = "windows");
             let options = WindowOptions {
                 window_bounds: Some(open_bounds),
+                display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some("RustCommander".into()),
                     ..Default::default()

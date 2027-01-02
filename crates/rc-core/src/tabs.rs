@@ -136,9 +136,14 @@ pub struct PersistedPaneTabs {
     pub tabs: Vec<TabState>,
 }
 
+fn default_v2_version() -> u32 {
+    PersistedTabs::CURRENT_VERSION
+}
+
 /// V2 multi-pane persisted tab state (`tabs.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedTabs {
+    #[serde(default = "default_v2_version")]
     pub version: u32,
     pub active_pane: PaneId,
     #[serde(default)]
@@ -257,10 +262,19 @@ impl PaneTabManager {
                 seen_ids.insert(t.id);
             }
             // Reset LockedAllowDirChange tabs back to their locked root on startup,
+            // unlock tabs whose locked_root was an ephemeral VirtualList,
             // and clear any stale locked_root on Unlocked tabs.
             if t.lock_mode.is_locked() {
                 if let Some(root) = t.locked_root.clone() {
-                    t.current_path = root;
+                    if matches!(root, VfsPath::VirtualList { .. }) {
+                        t.lock_mode = TabLockMode::Unlocked;
+                        t.locked_root = None;
+                    } else {
+                        t.current_path = root;
+                    }
+                } else if matches!(t.current_path, VfsPath::VirtualList { .. }) {
+                    t.lock_mode = TabLockMode::Unlocked;
+                    t.locked_root = None;
                 } else {
                     t.locked_root = Some(t.current_path.clone());
                 }
@@ -978,6 +992,48 @@ mod tests {
         assert_eq!(
             roundtrip.pane_tabs(PaneId::SLOT_4).unwrap().tabs[0].current_path,
             VfsPath::Local("/p4".into())
+        );
+    }
+
+    #[test]
+    fn from_persisted_unlocks_virtual_list_locked_root() {
+        let mut tab = TabState::new(TabId(1), VfsPath::Local("/real".into()));
+        tab.lock_mode = TabLockMode::LockedAllowDirChange;
+        tab.locked_root = Some(VfsPath::VirtualList {
+            id: "dead-search".into(),
+            title: "Search".into(),
+        });
+        let restored = PaneTabManager::from_persisted(vec![tab], 0, VfsPath::Local("/".into()));
+        let t = restored.active_tab();
+        assert_eq!(t.lock_mode, TabLockMode::Unlocked);
+        assert_eq!(t.locked_root, None);
+        assert_eq!(t.current_path, VfsPath::Local("/real".into()));
+    }
+
+    #[test]
+    fn persisted_tabs_v2_missing_version_defaults_to_current() {
+        let raw = r#"
+active_pane = 0
+last_active_pane = 1
+
+[panes.0]
+active = 0
+
+[[panes.0.tabs]]
+id = 1
+lock_mode = "unlocked"
+color = "none"
+
+[panes.0.tabs.current_path]
+Local = "/tmp"
+"#;
+        let parsed: PersistedTabsFile = toml::from_str(raw).unwrap();
+        let v2 = parsed.into_persisted();
+        assert_eq!(v2.version, PersistedTabs::CURRENT_VERSION);
+        assert_eq!(v2.active_pane, PaneId::SLOT_1);
+        assert_eq!(
+            v2.pane_tabs(PaneId::SLOT_1).unwrap().tabs[0].current_path,
+            VfsPath::Local("/tmp".into())
         );
     }
 }

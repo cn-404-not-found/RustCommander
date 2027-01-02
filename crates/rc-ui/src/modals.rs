@@ -2301,7 +2301,10 @@ impl RustCommanderWorkspace {
                                     pal,
                                     cx.listener(move |this, _ev, window, cx| {
                                         if let Some(tp) = this.model.target_pane_for(pane) {
-                                            this.navigate_pane(tp, VfsPath::Local(p_opp.clone()));
+                                            this.navigate_pane_background(
+                                                tp,
+                                                VfsPath::Local(p_opp.clone()),
+                                            );
                                         }
                                         this.close_modal(window, cx);
                                         cx.notify();

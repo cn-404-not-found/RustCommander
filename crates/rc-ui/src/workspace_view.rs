@@ -540,6 +540,7 @@ pub(crate) enum ActiveModal {
 
 pub(crate) struct PaneUiState {
     pub scroll: UniformListScrollHandle,
+    pub x_scroll: gpui::ScrollHandle,
     pub last_loaded_path: Option<VfsPath>,
     pub dir_reload_gen: u64,
     pub pending_select_cursor: bool,
@@ -549,6 +550,7 @@ impl PaneUiState {
     pub(crate) fn new() -> Self {
         Self {
             scroll: UniformListScrollHandle::new(),
+            x_scroll: gpui::ScrollHandle::new(),
             last_loaded_path: None,
             dir_reload_gen: 0,
             pending_select_cursor: false,
@@ -715,8 +717,8 @@ impl RustCommanderWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        config.clamp_metrics();
         let migrated = config.migrate_if_needed();
+        config.clamp_metrics();
         sync_component_theme(config.theme, Some(window), cx);
 
         let default_dir = std::env::current_dir()
@@ -2151,8 +2153,27 @@ impl RustCommanderWorkspace {
         });
     }
 
+    pub(crate) fn focus_pane(&mut self, pane: PaneId) -> bool {
+        if self.model.set_active(pane) {
+            self.pending_sync_filter = true;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn navigate_pane(&mut self, pane: PaneId, target: VfsPath) {
-        self.model.set_active(pane);
+        self.navigate_pane_inner(pane, target, true);
+    }
+
+    pub(crate) fn navigate_pane_background(&mut self, pane: PaneId, target: VfsPath) {
+        self.navigate_pane_inner(pane, target, false);
+    }
+
+    fn navigate_pane_inner(&mut self, pane: PaneId, target: VfsPath, focus: bool) {
+        if focus {
+            self.model.set_active(pane);
+        }
         self.pending_item_click = None;
         self.set_pending_select_flag(pane, false);
         let state = self.model.pane_mut(pane);
@@ -2161,14 +2182,16 @@ impl RustCommanderWorkspace {
         state.clear_quick_filter();
         state.selected_paths.clear();
         state.selection_anchor = None;
-        self.pending_sync_filter = true;
+        if focus || self.model.active == pane {
+            self.pending_sync_filter = true;
+        }
         self.reload_pane(pane);
         self.sync_watched_dirs();
         self.persist_state();
     }
 
     pub(crate) fn navigate_up(&mut self, pane: PaneId) {
-        self.model.set_active(pane);
+        self.focus_pane(pane);
         self.pending_item_click = None;
         self.set_pending_select_flag(pane, false);
         if self
@@ -2243,19 +2266,24 @@ impl RustCommanderWorkspace {
             tracing::warn!(error = %err, "failed to persist config.toml");
         }
         // Never persist ephemeral in-memory VirtualList tabs across restarts.
-        // If a locked tab is temporarily viewing a VirtualList, save it snapped back to its locked_root.
+        // If a locked tab is temporarily viewing a VirtualList, save it snapped back to its
+        // locked_root — or unlock it if the locked_root itself was an ephemeral VirtualList.
         let sanitize_tabs = |mgr: &PaneTabManager| -> (Vec<TabState>, usize) {
             let mut kept = Vec::new();
             let mut new_active = 0usize;
             for (i, t) in mgr.tabs().iter().enumerate() {
                 let mut tab_copy = t.clone();
+                if tab_copy
+                    .locked_root
+                    .as_ref()
+                    .is_some_and(|r| matches!(r, VfsPath::VirtualList { .. }))
+                {
+                    tab_copy.lock_mode = TabLockMode::Unlocked;
+                    tab_copy.locked_root = None;
+                }
                 if matches!(tab_copy.current_path, VfsPath::VirtualList { .. }) {
                     if tab_copy.lock_mode.is_locked() {
-                        if let Some(root) = tab_copy
-                            .locked_root
-                            .clone()
-                            .filter(|r| !matches!(r, VfsPath::VirtualList { .. }))
-                        {
+                        if let Some(root) = tab_copy.locked_root.clone() {
                             tab_copy.current_path = root;
                         } else {
                             continue;
@@ -3118,7 +3146,7 @@ impl RustCommanderWorkspace {
             QuickJumpAction::OppositePane => {
                 if let Some(opp) = self.model.target_pane_for(pane) {
                     if is_dir {
-                        self.navigate_pane(opp, VfsPath::Local(path));
+                        self.navigate_pane_background(opp, VfsPath::Local(path));
                     } else {
                         self.open_external_path(opp, path, true, false);
                     }
@@ -4766,6 +4794,7 @@ impl RustCommanderWorkspace {
         let error_text = state.last_error.clone();
         let loading = state.is_loading;
         let scroll_handle = self.scroll_handle(pane).clone();
+        let x_scroll = self.pane_ui(pane).x_scroll.clone();
         let drag_hover_snapshot = self.drag_hover.clone();
         let drives_snapshot = self.drives.clone();
         let cut_paths_snapshot = self.cut_paths.clone();
@@ -5302,8 +5331,9 @@ impl RustCommanderWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev, _w, cx| {
-                                this.model.set_active(pane);
-                                this.pending_sync_filter = true;
+                                if this.focus_pane(pane) && this.model.maximized.is_some() {
+                                    this.persist_state();
+                                }
                                 cx.notify();
                             }),
                         )
@@ -5652,7 +5682,7 @@ impl RustCommanderWorkspace {
                                 return;
                             }
                             if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
-                                this.model.set_active(pane);
+                                this.focus_pane(pane);
                                 this.modal = ActiveModal::ContextMenu {
                                     pane,
                                     kind: ContextMenuKind::BlankArea,
@@ -5735,7 +5765,7 @@ impl RustCommanderWorkspace {
                             cx.stop_propagation();
                             return;
                         }
-                        this.model.set_active(pane);
+                        this.focus_pane(pane);
                         this.modal = ActiveModal::ContextMenu {
                             pane,
                             kind: ContextMenuKind::ColumnHeader,
@@ -6049,7 +6079,7 @@ impl RustCommanderWorkspace {
                                 .justify_between()
                                 .w_full()
                                 .h(px(row_h))
-                                .px(px(6.0))
+                                .px(px(4.0))
                                 .rounded(px(4.0))
                                 .border_2()
                                 .border_color(up_border)
@@ -6074,7 +6104,7 @@ impl RustCommanderWorkspace {
                                         this.marquee = None;
                                         window.focus(&this.focus_handle, cx);
                                         this.item_click_consumed_pos = Some(ev.position);
-                                        this.model.set_active(pane);
+                                        this.focus_pane(pane);
                                         let now = Instant::now();
                                         let up_marker = PathBuf::from("..");
                                         let is_double = ev.click_count >= 2
@@ -6191,17 +6221,29 @@ impl RustCommanderWorkspace {
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .justify_between()
+                                        .when(is_drives_view, |d| d.flex_1().min_w(px(64.0)))
+                                        .when(!is_drives_view, |d| {
+                                            d.w(px(name_col_w)).flex_shrink_0()
+                                        })
+                                        .overflow_hidden()
                                         .child(
-                                            Icon::new(IconName::ArrowUp)
-                                                .size(px(row_icon_sz - 1.0))
-                                                .text_color(pal.text_muted),
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    Icon::new(IconName::ArrowUp)
+                                                        .size(px(row_icon_sz - 1.0))
+                                                        .text_color(pal.text_muted),
+                                                )
+                                                .child(".."),
                                         )
-                                        .child(".."),
+                                        .when_some(up_hover_mode, |d, m| {
+                                            d.child(drop_action_badge(m, locale, list_fs, pal))
+                                        }),
                                 )
-                                .when_some(up_hover_mode, |d, m| {
-                                    d.child(drop_action_badge(m, locale, list_fs, pal))
-                                })
                                 .into_any_element(),
                         );
                         continue;
@@ -6517,8 +6559,8 @@ impl RustCommanderWorkspace {
                         .items_center()
                         .w_full()
                         .h(px(row_h))
-                        .pl(px(6.0))
-                        .pr(px(6.0))
+                        .pl(px(4.0))
+                        .pr(px(4.0))
                         .overflow_hidden()
                         .rounded(px(4.0))
                         .border_2()
@@ -6867,7 +6909,7 @@ impl RustCommanderWorkspace {
                         return;
                     }
                     if !matches!(this.model.pane(pane).current_path(), VfsPath::Drives) {
-                        this.model.set_active(pane);
+                        this.focus_pane(pane);
                         if ev.modifiers.shift {
                             #[cfg(windows)]
                             {
@@ -6948,6 +6990,10 @@ impl RustCommanderWorkspace {
         // pixel-aligned while scrolling; place the vertical scrollbar in a dedicated
         // right-side gutter with `viewport_from_layout()` so wide columns never push
         // it off-screen or let it steal/overlap row width when scrolling.
+        let x_viewport_w = f32::from(x_scroll.bounds().size.width);
+        let show_hscroll = !is_drives_view
+            && (x_scroll.max_offset().x > px(1.0)
+                || (x_viewport_w > 1.0 && total_cols_w > x_viewport_w + 1.0));
         let list_wrap = div()
             .flex()
             .flex_row()
@@ -6958,25 +7004,48 @@ impl RustCommanderWorkspace {
             .overflow_hidden()
             .child(
                 div()
-                    .id(SharedString::from(format!("tbl-xscroll-{pane:?}")))
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .when(!is_drives_view, |d| d.overflow_x_scroll())
                     .child(
                         div()
+                            .id(SharedString::from(format!("tbl-xscroll-{pane:?}")))
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .w_full()
-                            .when(!is_drives_view, |d| d.min_w(px(total_cols_w)))
-                            .child(header)
-                            .child(inner_list_wrap),
-                    ),
+                            .overflow_hidden()
+                            .when(!is_drives_view, |d| {
+                                d.overflow_x_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .track_scroll(&x_scroll)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .w_full()
+                                    .when(!is_drives_view, |d| d.min_w(px(total_cols_w)))
+                                    .child(header)
+                                    .child(inner_list_wrap),
+                            ),
+                    )
+                    .when(show_hscroll, |d| {
+                        d.child(
+                            div().relative().w_full().h(px(16.0)).flex_shrink_0().child(
+                                Scrollbar::horizontal(&x_scroll)
+                                    .id(SharedString::from(format!("hscroll-{pane:?}")))
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always),
+                            ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -7001,7 +7070,10 @@ impl RustCommanderWorkspace {
                                 .viewport_from_layout()
                                 .mode(ScrollbarMode::Always),
                         ),
-                    ),
+                    )
+                    .when(show_hscroll, |d| {
+                        d.child(div().w_full().h(px(16.0)).flex_shrink_0())
+                    }),
             );
 
         div()
@@ -7262,6 +7334,20 @@ impl Render for RustCommanderWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_messages();
         if std::mem::take(&mut self.pending_activate_window) {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = HasWindowHandle::window_handle(window) {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        rc_platform::bring_window_to_front(win32.hwnd.get());
+                    } else {
+                        window.activate_window();
+                    }
+                } else {
+                    window.activate_window();
+                }
+            }
+            #[cfg(not(windows))]
             window.activate_window();
             window.focus(&self.focus_handle, cx);
         }
@@ -8466,8 +8552,14 @@ impl Render for RustCommanderWorkspace {
                     }
                 } else if key == "tab" {
                     let delta = if m.shift { -1 } else { 1 };
+                    let prev_active = this.model.active;
                     this.model.cycle_active(delta);
-                    this.pending_sync_filter = true;
+                    if this.model.active != prev_active {
+                        this.pending_sync_filter = true;
+                        if this.model.maximized.is_some() {
+                            this.persist_state();
+                        }
+                    }
                 } else if m.alt && m.shift && key == "enter" {
                     this.open_folder_size_modal(pane, None);
                 } else if m.alt && !m.shift && key == "enter" {
@@ -8610,7 +8702,7 @@ impl Render for RustCommanderWorkspace {
                     if let Some(target) = this.model.target_pane_for(pane) {
                         if let Some(entry) = this.model.pane(pane).cursor_entry().cloned() {
                             if entry.is_dir() {
-                                this.navigate_pane(target, VfsPath::Local(entry.path));
+                                this.navigate_pane_background(target, VfsPath::Local(entry.path));
                             }
                         }
                     }
@@ -8670,13 +8762,13 @@ impl Render for RustCommanderWorkspace {
                         "3" => PaneId::SLOT_3,
                         _ => PaneId::SLOT_4,
                     };
-                    if this.model.set_active(slot) {
-                        this.pending_sync_filter = true;
+                    if this.focus_pane(slot) && this.model.maximized.is_some() {
+                        this.persist_state();
                     }
                 } else if primary && (key == "=" || key == "+") {
                     if let Some(target) = this.model.target_pane_for(pane) {
                         let cur = this.model.active_pane().current_path().clone();
-                        this.navigate_pane(target, cur);
+                        this.navigate_pane_background(target, cur);
                     }
                 } else if primary && !m.shift && key == "h" {
                     let v = !this.config.show_hidden;

@@ -108,16 +108,29 @@ fn make_name<'a>(key: &'a str, socket_path: Option<&'a Path>) -> Result<Name<'a>
     }
 }
 
+fn forward_message(stream: &mut Stream, msg: &InstanceMessage) -> Result<(), PlatformError> {
+    let line = serde_json_line(msg);
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| PlatformError::Ipc(format!("failed to forward IPC message: {e}")))?;
+    stream
+        .flush()
+        .map_err(|e| PlatformError::Ipc(format!("failed to flush IPC message: {e}")))?;
+    Ok(())
+}
+
 fn connect_with_retry(name: &Name<'_>) -> std::io::Result<Stream> {
     let mut last_err = None;
     for attempt in 0..4 {
         match Stream::connect(name.clone()) {
             Ok(s) => return Ok(s),
             Err(e) => {
-                // Retry briefly on busy named pipe (ERROR_PIPE_BUSY = 231) or WouldBlock.
+                // Retry briefly on busy named pipe (ERROR_PIPE_BUSY = 231), WouldBlock,
+                // or a transient ConnectionRefused during primary startup/replacement.
                 let retryable = e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut
-                    || e.raw_os_error() == Some(231);
+                    || e.raw_os_error() == Some(231)
+                    || (e.kind() == std::io::ErrorKind::ConnectionRefused && attempt < 1);
                 last_err = Some(e);
                 if !retryable || attempt == 3 {
                     break;
@@ -127,6 +140,13 @@ fn connect_with_retry(name: &Name<'_>) -> std::io::Result<Stream> {
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("IPC connect failed")))
+}
+
+fn is_stale_socket_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+    )
 }
 
 impl SingleInstanceGuard {
@@ -154,32 +174,52 @@ impl SingleInstanceGuard {
         msg: &InstanceMessage,
     ) -> Result<Option<Self>, PlatformError> {
         let name = make_name(key, socket_path.as_deref())?;
-        if let Ok(mut stream) = connect_with_retry(&name) {
-            let line = serde_json_line(msg);
-            stream
-                .write_all(line.as_bytes())
-                .map_err(|e| PlatformError::Ipc(format!("failed to forward IPC message: {e}")))?;
-            stream
-                .flush()
-                .map_err(|e| PlatformError::Ipc(format!("failed to flush IPC message: {e}")))?;
-            return Ok(None);
-        }
+        let first_connect_err = match connect_with_retry(&name) {
+            Ok(mut stream) => {
+                forward_message(&mut stream, msg)?;
+                return Ok(None);
+            }
+            Err(e) => e,
+        };
 
-        // Remove stale Unix socket file if needed before binding.
+        // Remove stale Unix socket file only on ConnectionRefused/NotFound before binding.
         if let Some(ref sp) = socket_path {
-            let _ = std::fs::remove_file(sp);
+            if is_stale_socket_error(&first_connect_err) {
+                let _ = std::fs::remove_file(sp);
+            } else if sp.exists() {
+                return Err(PlatformError::Ipc(first_connect_err.to_string()));
+            }
         }
 
-        let listener = match ListenerOptions::new().name(name).create_sync() {
+        // Disable interprocess's default reclaim_name(true) so SingleInstanceGuard::drop
+        // is the sole unlinker and cannot race with a newly started primary instance.
+        let listener = match ListenerOptions::new()
+            .name(name)
+            .reclaim_name(false)
+            .create_sync()
+        {
             Ok(l) => l,
             Err(first_err)
                 if socket_path.is_some() && first_err.kind() == std::io::ErrorKind::AddrInUse =>
             {
                 let sp = socket_path.as_deref().unwrap();
-                let _ = std::fs::remove_file(sp);
                 let retry_name = make_name(key, Some(sp))?;
+                // Another primary may have won the race between connect and bind; retry
+                // connecting before deciding the socket file is stale.
+                match connect_with_retry(&retry_name) {
+                    Ok(mut stream) => {
+                        forward_message(&mut stream, msg)?;
+                        return Ok(None);
+                    }
+                    Err(e) if is_stale_socket_error(&e) => {
+                        let _ = std::fs::remove_file(sp);
+                    }
+                    Err(e) => return Err(PlatformError::Ipc(e.to_string())),
+                }
+                let retry_bind_name = make_name(key, Some(sp))?;
                 ListenerOptions::new()
-                    .name(retry_name)
+                    .name(retry_bind_name)
+                    .reclaim_name(false)
                     .create_sync()
                     .map_err(|e| PlatformError::Ipc(e.to_string()))?
             }
@@ -426,6 +466,44 @@ mod tests {
         .expect("should become primary instance");
         assert!(sock_path.exists());
         drop(guard);
+        assert!(!sock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_fs_socket_forwards_without_stealing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("live.sock");
+        let primary = SingleInstanceGuard::acquire_or_forward_inner(
+            "live.sock",
+            Some(sock_path.clone()),
+            &InstanceMessage::default(),
+        )
+        .unwrap()
+        .expect("first launch should become primary");
+
+        let forwarded = SingleInstanceGuard::acquire_or_forward_inner(
+            "live.sock",
+            Some(sock_path.clone()),
+            &InstanceMessage {
+                paths: vec![PathBuf::from("/tmp/hello")],
+                select: false,
+                new_tab: true,
+            },
+        )
+        .unwrap();
+        assert!(forwarded.is_none());
+
+        let msg = primary
+            .incoming
+            .as_ref()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(msg.paths, vec![PathBuf::from("/tmp/hello")]);
+        assert!(msg.new_tab);
+
+        drop(primary);
         assert!(!sock_path.exists());
     }
 }
