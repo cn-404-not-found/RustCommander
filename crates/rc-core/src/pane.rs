@@ -489,6 +489,8 @@ pub struct PaneState {
     pub sort_spec: SortSpec,
     pub show_hidden: bool,
     pub folder_sizes: HashMap<PathBuf, u64>,
+    /// Remembers the last visited local directory per drive/filesystem root label.
+    pub last_path_per_drive: HashMap<String, PathBuf>,
     pub pending_cursor_name: Option<String>,
     pub is_loading: bool,
     pub last_error: Option<String>,
@@ -496,6 +498,11 @@ pub struct PaneState {
 
 impl PaneState {
     pub fn new(tabs: PaneTabManager, sort_spec: SortSpec, show_hidden: bool) -> Self {
+        let mut last_path_per_drive = HashMap::new();
+        if let Some(p) = tabs.active_tab().current_path.as_local() {
+            let label = crate::tabs::drive_root_label(p);
+            last_path_per_drive.insert(label, p.to_path_buf());
+        }
         Self {
             tabs,
             entries: Vec::new(),
@@ -506,10 +513,46 @@ impl PaneState {
             sort_spec,
             show_hidden,
             folder_sizes: HashMap::new(),
+            last_path_per_drive,
             pending_cursor_name: None,
             is_loading: false,
             last_error: None,
         }
+    }
+
+    pub fn remember_drive_path(&mut self, path: &Path) {
+        let label = crate::tabs::drive_root_label(path);
+        if !label.is_empty() {
+            self.last_path_per_drive.insert(label, path.to_path_buf());
+        }
+    }
+
+    /// Resolve the destination directory when clicking a drive root:
+    /// - Same drive as currently active -> jump straight to the drive root.
+    /// - Different drive -> prefer opposite pane's path on that drive, else this pane's
+    ///   last visited directory on that drive, else the drive root itself.
+    pub fn resolve_drive_switch_target(
+        &self,
+        clicked_root: &Path,
+        other_pane_path: Option<&Path>,
+    ) -> PathBuf {
+        let target_label = crate::tabs::drive_root_label(clicked_root);
+        let cur_label = self
+            .current_path()
+            .as_local()
+            .map(crate::tabs::drive_root_label);
+        if cur_label.as_deref() == Some(target_label.as_str()) {
+            return clicked_root.to_path_buf();
+        }
+        if let Some(other) = other_pane_path {
+            if crate::tabs::drive_root_label(other) == target_label {
+                return other.to_path_buf();
+            }
+        }
+        if let Some(prev) = self.last_path_per_drive.get(&target_label) {
+            return prev.clone();
+        }
+        clicked_root.to_path_buf()
     }
 
     pub fn current_path(&self) -> &VfsPath {
@@ -1563,5 +1606,30 @@ mod tests {
         );
         assert_eq!(model.preset, LayoutPreset::Quad);
         assert_eq!(model.root.detect_preset(), Some(LayoutPreset::Quad));
+    }
+
+    #[test]
+    fn resolve_drive_switch_target_remembers_per_drive_and_prefers_other_pane() {
+        let mut pane = PaneState::new(
+            PaneTabManager::new(VfsPath::Local(PathBuf::from(r"C:\work"))),
+            SortSpec::default(),
+            false,
+        );
+        pane.remember_drive_path(Path::new(r"D:\projects\rc"));
+        // Same drive -> root
+        assert_eq!(
+            pane.resolve_drive_switch_target(Path::new(r"C:\"), None),
+            PathBuf::from(r"C:\")
+        );
+        // Different drive, no other pane on D: -> remembered path
+        assert_eq!(
+            pane.resolve_drive_switch_target(Path::new(r"D:\"), Some(Path::new(r"E:\data"))),
+            PathBuf::from(r"D:\projects\rc")
+        );
+        // Different drive, other pane is on D: -> prefer other pane
+        assert_eq!(
+            pane.resolve_drive_switch_target(Path::new(r"D:\"), Some(Path::new(r"D:\incoming"))),
+            PathBuf::from(r"D:\incoming")
+        );
     }
 }

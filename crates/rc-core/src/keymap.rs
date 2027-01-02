@@ -32,6 +32,48 @@ pub enum Action {
     PasteClipboard,
     Refresh,
     CycleSplitLayout,
+    MultiRename,
+    CompareDirs,
+    SelectMask,
+    DeselectMask,
+    SelectSameExt,
+}
+
+impl Action {
+    pub const ALL: [Self; 32] = [
+        Self::SwitchPane,
+        Self::CopyToOpposite,
+        Self::MoveToOpposite,
+        Self::NewFolder,
+        Self::NewFile,
+        Self::Rename,
+        Self::MultiRename,
+        Self::DeleteTrash,
+        Self::DeletePermanent,
+        Self::SelectToggle,
+        Self::SelectAll,
+        Self::SelectMask,
+        Self::DeselectMask,
+        Self::SelectSameExt,
+        Self::NavigateUp,
+        Self::NavigateBack,
+        Self::NavigateForward,
+        Self::NewTab,
+        Self::CloseTab,
+        Self::ReopenClosedTab,
+        Self::ResetLockedTab,
+        Self::ToggleHidden,
+        Self::FocusQuickFilter,
+        Self::ClearQuickFilter,
+        Self::OpenSearch,
+        Self::OpenHotlist,
+        Self::CompareDirs,
+        Self::CopyClipboard,
+        Self::CutClipboard,
+        Self::PasteClipboard,
+        Self::Refresh,
+        Self::CycleSplitLayout,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +202,100 @@ impl Default for KeymapConfig {
             Action::CycleSplitLayout,
             KeyStroke::new("s", true, true, false),
         );
+        b.insert(Action::MultiRename, KeyStroke::new("m", true, false, false));
+        b.insert(
+            Action::CompareDirs,
+            KeyStroke::new("f2", false, true, false),
+        );
+        b.insert(
+            Action::SelectMask,
+            KeyStroke::new("numpad+", false, false, false),
+        );
+        b.insert(
+            Action::DeselectMask,
+            KeyStroke::new("numpad-", false, false, false),
+        );
+        b.insert(
+            Action::SelectSameExt,
+            KeyStroke::new("+", false, false, true),
+        );
         Self { bindings: b }
+    }
+}
+
+impl KeymapConfig {
+    /// Ensure any newly introduced actions get their default bindings when loading an older TOML.
+    pub fn fill_missing_defaults(&mut self) {
+        let defaults = Self::default();
+        for (action, stroke) in defaults.bindings {
+            self.bindings.entry(action).or_insert(stroke);
+        }
+    }
+
+    pub fn binding(&self, action: Action) -> Option<&KeyStroke> {
+        self.bindings.get(&action)
+    }
+
+    pub fn find_conflict(&self, target: Action, stroke: &KeyStroke) -> Option<Action> {
+        self.bindings
+            .iter()
+            .find(|(&a, s)| a != target && *s == stroke)
+            .map(|(&a, _)| a)
+    }
+
+    pub fn set_binding(&mut self, action: Action, stroke: KeyStroke, clear_conflict: bool) {
+        if clear_conflict {
+            if let Some(other) = self.find_conflict(action, &stroke) {
+                self.bindings.remove(&other);
+            }
+        }
+        self.bindings.insert(action, stroke);
+    }
+
+    pub fn clear_binding(&mut self, action: Action) {
+        self.bindings.remove(&action);
+    }
+
+    pub fn reset_action(&mut self, action: Action) {
+        if let Some(stroke) = Self::default().bindings.get(&action).cloned() {
+            self.bindings.insert(action, stroke);
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keymap_conflict_detection_and_overwrite() {
+        let mut km = KeymapConfig::default();
+        let f5 = KeyStroke::new("f5", false, false, false);
+        assert_eq!(
+            km.find_conflict(Action::MultiRename, &f5),
+            Some(Action::CopyToOpposite)
+        );
+        km.set_binding(Action::MultiRename, f5.clone(), true);
+        assert_eq!(km.binding(Action::MultiRename), Some(&f5));
+        assert_eq!(km.binding(Action::CopyToOpposite), None);
+        km.reset_action(Action::CopyToOpposite);
+        assert_eq!(km.binding(Action::CopyToOpposite), Some(&f5));
+    }
+
+    #[test]
+    fn fill_missing_defaults_adds_new_actions_without_clobbering_custom() {
+        let mut km = KeymapConfig {
+            bindings: BTreeMap::new(),
+        };
+        let custom = KeyStroke::new("f9", false, false, false);
+        km.bindings.insert(Action::Refresh, custom.clone());
+        km.fill_missing_defaults();
+        assert_eq!(km.binding(Action::Refresh), Some(&custom));
+        assert!(km.binding(Action::MultiRename).is_some());
+        assert!(km.binding(Action::CompareDirs).is_some());
     }
 }

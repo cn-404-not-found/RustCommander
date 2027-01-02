@@ -1,8 +1,11 @@
 pub mod archive;
 pub mod config;
+pub mod dir_compare;
 pub mod hotlist;
 pub mod i18n;
 pub mod keymap;
+pub mod mask;
+pub mod multi_rename;
 pub mod pane;
 pub mod search;
 pub mod sort_filter;
@@ -20,9 +23,19 @@ pub use config::{
     ExtensionColumnMode, HitTestMode, Locale, PaneColumnConfig, PortablePaths, SplitLayout,
     TabWidthMode, ThemeMode, WindowGeometry, WindowStartMode, DEFAULT_NAME_COLUMN_WIDTH,
 };
+pub use dir_compare::{
+    compare_directories, CompareStatus, DirCompareResult, SyncDirection, SyncPlanItem,
+    DEFAULT_FAT_TIME_TOLERANCE,
+};
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};
 pub use keymap::{Action, KeyStroke, KeymapConfig};
+pub use mask::MaskFilter;
+pub use multi_rename::{
+    execute_multi_rename, preview_multi_rename, undo_multi_rename, MultiRenameOptions,
+    RenameCaseMode, RenameExecutionReport, RenameInputItem, RenamePreviewItem, RenamePreviewPlan,
+    RenameStatus, RenameUndoBatch, RenameUndoPair,
+};
 pub use pane::{
     breadcrumb_segments, clamp_split_ratio, collapse_breadcrumb_segments, generate_copy_name,
     resolve_drop_intent, DragButton, DragModifiers, DropIntent, DropTargetKind, LayoutPreset,

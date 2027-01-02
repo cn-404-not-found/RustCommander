@@ -290,7 +290,11 @@ impl RustCommanderWorkspace {
         let ui_fs = self.config.ui_font_size;
         let list_fs = self.config.list_font_size;
         match self.modal.clone() {
-            ActiveModal::None => None,
+            ActiveModal::None
+            | ActiveModal::MultiRename
+            | ActiveModal::MaskSelect { .. }
+            | ActiveModal::TransferConfirm { .. }
+            | ActiveModal::SyncChecklist => None,
             ActiveModal::Conflict {
                 info,
                 respond,
@@ -1512,7 +1516,7 @@ impl RustCommanderWorkspace {
                                     }),
                                 )),
                         ),
-                    _ => {
+                    2 => {
                         let tools = div().flex().flex_col().gap(px(10.0));
                         #[cfg(windows)]
                         let tools = tools.child(
@@ -1642,6 +1646,8 @@ impl RustCommanderWorkspace {
                                     ),
                             )
                     }
+                    3 => div().child(self.render_keymap_settings_tab(pal, cx)),
+                    _ => div(),
                 };
 
                 let vp_s = window.viewport_size();
@@ -1777,6 +1783,22 @@ impl RustCommanderWorkspace {
                                                         } = &mut this.modal
                                                         {
                                                             *active_tab = 2;
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_btn(
+                                                    "st-tab-3".into(),
+                                                    t(locale, TextKey::SettingsTabKeymap),
+                                                    active_tab == 3,
+                                                    ui_fs,
+                                                    pal,
+                                                    cx.listener(|this, _ev, _w, cx| {
+                                                        if let ActiveModal::Settings {
+                                                            active_tab,
+                                                        } = &mut this.modal
+                                                        {
+                                                            *active_tab = 3;
                                                         }
                                                         cx.notify();
                                                     }),
@@ -2603,6 +2625,35 @@ impl RustCommanderWorkspace {
                                 }),
                             ))
                             .child(ctx_divider(pal))
+                            .child(ctx_menu_item(
+                                "ctx-multi-rename",
+                                Some(IconName::SquarePen),
+                                t(locale, TextKey::CtxMultiRename),
+                                Some(primary_shortcut("M")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.close_modal(window, cx);
+                                    this.open_multi_rename(pane, window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_menu_item(
+                                "ctx-sel-same-ext",
+                                Some(IconName::Check),
+                                t(locale, TextKey::CtxSelectSameExt),
+                                Some(SharedString::from("Alt++")),
+                                false,
+                                ui_fs,
+                                pal,
+                                cx.listener(move |this, _ev, window, cx| {
+                                    this.select_same_extension(pane);
+                                    this.close_modal(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(ctx_divider(pal))
                             .child(if is_local_cur {
                                 ctx_menu_item(
                                     "ctx-compress-zip",
@@ -2787,6 +2838,33 @@ impl RustCommanderWorkspace {
                         menu_body
                             .when(is_local_dir, |d| {
                                 d.child(ctx_menu_item(
+                                    "ctx-sel-mask",
+                                    Some(IconName::ListFilter),
+                                    t(locale, TextKey::CtxSelectMask),
+                                    Some(SharedString::from("Num+")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.open_mask_modal(pane, true, window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    "ctx-desel-mask",
+                                    Some(IconName::ListFilter),
+                                    t(locale, TextKey::CtxDeselectMask),
+                                    Some(SharedString::from("Num-")),
+                                    false,
+                                    ui_fs,
+                                    pal,
+                                    cx.listener(move |this, _ev, window, cx| {
+                                        this.open_mask_modal(pane, false, window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_divider(pal))
+                                .child(ctx_menu_item(
                                     "ctx-new-dir",
                                     Some(IconName::FolderPlus),
                                     t(locale, TextKey::CtxNewFolder),

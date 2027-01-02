@@ -76,6 +76,8 @@ pub struct TransferJob {
     pub kind: TransferKind,
     pub sources: Vec<PathBuf>,
     pub destination_dir: PathBuf,
+    /// Optional wildcard mask filter (e.g. `*.rs;*.toml | target*`).
+    pub mask_filter: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -597,6 +599,7 @@ fn collect_ops(
     kind: TransferKind,
     sources: &[PathBuf],
     dst_dir: &Path,
+    mask: Option<&crate::mask::MaskFilter>,
 ) -> Result<(Vec<FileOp>, u64), TransferError> {
     let mut ops = Vec::new();
     let mut total_bytes = 0u64;
@@ -614,6 +617,12 @@ fn collect_ops(
             path: src.clone(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"),
         })?;
+        let name_str = name.to_string_lossy();
+        let is_dir =
+            meta.file_type().is_dir() && !rc_vfs::is_symlink_or_junction_at(&src_norm, &meta);
+        if !is_dir && mask.is_some_and(|m| !m.matches(&name_str, false)) {
+            continue;
+        }
         let mut target = dst_dir.join(name);
         if same_dir && kind == TransferKind::Copy && dest_entry_exists(&target) {
             target = auto_rename_dest(&target, meta.file_type().is_dir());
@@ -633,7 +642,7 @@ fn collect_ops(
                     dst: target,
                 });
             }
-            walk_dir_ops(src, &target, &mut ops, &mut total_bytes)?;
+            walk_dir_ops(src, &target, mask, &mut ops, &mut total_bytes)?;
         } else if meta.file_type().is_file() {
             let size = meta.len();
             total_bytes = total_bytes.saturating_add(size);
@@ -654,9 +663,11 @@ fn collect_ops(
 fn walk_dir_ops(
     src_dir: &Path,
     dst_dir: &Path,
+    mask: Option<&crate::mask::MaskFilter>,
     ops: &mut Vec<FileOp>,
     total_bytes: &mut u64,
 ) -> Result<(), TransferError> {
+    let dir_op_index = ops.len();
     ops.push(FileOp {
         src: src_dir.to_path_buf(),
         dst: dst_dir.to_path_buf(),
@@ -674,7 +685,9 @@ fn walk_dir_ops(
             source,
         })?;
         let child_src = entry.path();
-        let child_dst = dst_dir.join(entry.file_name());
+        let child_name = entry.file_name();
+        let child_name_str = child_name.to_string_lossy();
+        let child_dst = dst_dir.join(&child_name);
         let child_norm = normalize_long_path(&child_src);
         let meta = fs::symlink_metadata(&child_norm).map_err(|source| TransferError::Io {
             path: child_src.clone(),
@@ -682,6 +695,9 @@ fn walk_dir_ops(
         })?;
         // Never follow directory symlinks or NTFS junctions during recursive copy/move.
         if rc_vfs::is_symlink_or_junction_at(&child_norm, &meta) {
+            if mask.is_some_and(|m| !m.matches(&child_name_str, false)) {
+                continue;
+            }
             ops.push(FileOp {
                 src: child_src,
                 dst: child_dst,
@@ -690,8 +706,11 @@ fn walk_dir_ops(
                 is_symlink: true,
             });
         } else if meta.file_type().is_dir() {
-            walk_dir_ops(&child_src, &child_dst, ops, total_bytes)?;
+            walk_dir_ops(&child_src, &child_dst, mask, ops, total_bytes)?;
         } else if meta.file_type().is_file() {
+            if mask.is_some_and(|m| !m.matches(&child_name_str, false)) {
+                continue;
+            }
             let size = meta.len();
             *total_bytes = total_bytes.saturating_add(size);
             ops.push(FileOp {
@@ -704,6 +723,10 @@ fn walk_dir_ops(
         } else {
             tracing::warn!(path = %child_src.display(), "skipping special non-regular file during transfer");
         }
+    }
+    // When a mask filter is active, avoid creating empty directories with zero matched items.
+    if mask.is_some() && ops.len() == dir_op_index + 1 {
+        ops.pop();
     }
     Ok(())
 }
@@ -728,10 +751,16 @@ fn execute_job_sync(
     };
 
     let sources = prune_overlapping_sources(&job.sources);
+    let compiled_mask = job
+        .mask_filter
+        .as_deref()
+        .map(crate::mask::MaskFilter::parse)
+        .filter(|m| !m.is_empty());
     let mut paused_elapsed = Duration::ZERO;
 
-    // Fast path for Move: try O(1) non-replacing move per top-level item if target doesn't exist.
-    if job.kind == TransferKind::Move {
+    // Fast path for Move: try O(1) non-replacing move per top-level item if target doesn't exist
+    // and no wildcard mask filter is active.
+    if job.kind == TransferKind::Move && compiled_mask.is_none() {
         let mut remaining = Vec::new();
         for src in &sources {
             match control.wait_if_paused_sync() {
@@ -823,6 +852,7 @@ fn execute_job_sync(
             job.kind,
             &remaining,
             &job.destination_dir,
+            compiled_mask.as_ref(),
             control,
             tx,
             progress,
@@ -836,6 +866,7 @@ fn execute_job_sync(
         job.kind,
         &sources,
         &job.destination_dir,
+        compiled_mask.as_ref(),
         control,
         tx,
         progress,
@@ -850,13 +881,14 @@ fn run_stream_ops(
     kind: TransferKind,
     sources: &[PathBuf],
     dst_dir: &Path,
+    mask: Option<&crate::mask::MaskFilter>,
     control: TransferControl,
     tx: &Sender<TransferEvent>,
     mut progress: TransferProgress,
     start: Instant,
     mut paused_elapsed: Duration,
 ) -> TransferProgress {
-    let (ops, total_bytes) = match collect_ops(kind, sources, dst_dir) {
+    let (ops, total_bytes) = match collect_ops(kind, sources, dst_dir, mask) {
         Ok(v) => v,
         Err(e) => {
             progress.status = TransferStatus::Failed;
@@ -1345,6 +1377,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![src_dir.clone()],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1365,6 +1398,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![src_dir.clone()],
                 destination_dir: src_dir.join("sub"),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1393,6 +1427,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![src],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1432,6 +1467,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![src],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             ctrl,
         );
@@ -1477,6 +1513,7 @@ mod tests {
                 kind: TransferKind::Move,
                 sources: vec![src_dir.join("folder")],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1530,6 +1567,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![src_dir.join("link.txt"), src_dir.join("broken")],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1600,6 +1638,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![f.clone()],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1621,6 +1660,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![f.clone()],
                 destination_dir: src_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1652,6 +1692,7 @@ mod tests {
                 kind: TransferKind::Copy,
                 sources: vec![real, link],
                 destination_dir: dst_dir.clone(),
+                mask_filter: None,
             },
             TransferControl::new(),
         );
@@ -1685,7 +1726,8 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let (ops, total_bytes) = collect_ops(TransferKind::Copy, &[src_dir], &dst_dir).unwrap();
+        let (ops, total_bytes) =
+            collect_ops(TransferKind::Copy, &[src_dir], &dst_dir, None).unwrap();
         let file_ops: Vec<_> = ops.iter().filter(|o| !o.is_dir).collect();
         assert_eq!(file_ops.len(), 1);
         assert_eq!(file_ops[0].src.file_name().unwrap(), "regular.txt");
@@ -1740,5 +1782,38 @@ mod tests {
         assert_eq!(folder_size_cancellable_sync(tmp.path(), &cancel), None);
         cancel.store(false, Ordering::Relaxed);
         assert_eq!(folder_size_cancellable_sync(tmp.path(), &cancel), Some(3));
+    }
+
+    #[test]
+    fn copy_with_mask_filter_skips_unmatched_and_empty_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(src.join("keep_dir")).unwrap();
+        fs::create_dir_all(src.join("empty_dir")).unwrap();
+        fs::write(src.join("keep_dir/main.rs"), b"fn main() {}").unwrap();
+        fs::write(src.join("keep_dir/notes.txt"), b"ignore").unwrap();
+        fs::write(src.join("empty_dir/temp.tmp"), b"ignore").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let rx = TransferEngine::spawn_job(
+            TransferJob {
+                id: 301,
+                kind: TransferKind::Copy,
+                sources: vec![src],
+                destination_dir: dst.clone(),
+                mask_filter: Some("*.rs".into()),
+            },
+            TransferControl::new(),
+        );
+        for ev in rx {
+            if let TransferEvent::Finished(p) = ev {
+                assert_eq!(p.status, TransferStatus::Completed);
+                assert_eq!(p.files_done, 1);
+            }
+        }
+        assert!(dst.join("src/keep_dir/main.rs").is_file());
+        assert!(!dst.join("src/keep_dir/notes.txt").exists());
+        assert!(!dst.join("src/empty_dir").exists());
     }
 }
