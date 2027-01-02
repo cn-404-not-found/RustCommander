@@ -4977,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "rc-app"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "flume",
  "ignore",
@@ -5017,7 +5017,7 @@ dependencies = [
 
 [[package]]
 name = "rc-platform"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "interprocess",
  "libc",
@@ -5036,7 +5036,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ui"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "flume",
  "gpui",
@@ -5054,7 +5054,7 @@ dependencies = [
 
 [[package]]
 name = "rc-vfs"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "bitflags 2.13.3",
  "serde",
