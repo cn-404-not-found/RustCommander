@@ -18,7 +18,7 @@ pub use archive::{
 pub use config::{
     atomic_write_toml, load_toml_or_default, AppConfig, ColumnKind, ConfigError,
     ExtensionColumnMode, HitTestMode, Locale, PaneColumnConfig, PortablePaths, SplitLayout,
-    TabWidthMode, ThemeMode, WindowGeometry, WindowStartMode,
+    TabWidthMode, ThemeMode, WindowGeometry, WindowStartMode, DEFAULT_NAME_COLUMN_WIDTH,
 };
 pub use hotlist::{HotlistConfig, HotlistItem};
 pub use i18n::{t, TextKey};

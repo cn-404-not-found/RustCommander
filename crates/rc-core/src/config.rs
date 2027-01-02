@@ -140,11 +140,19 @@ impl ColumnKind {
     }
 }
 
+pub const DEFAULT_NAME_COLUMN_WIDTH: f32 = 260.0;
+
+fn default_name_column_width() -> f32 {
+    DEFAULT_NAME_COLUMN_WIDTH
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PaneColumnConfig {
     pub visible_columns: Vec<ColumnKind>,
     pub column_widths: HashMap<ColumnKind, f32>,
+    #[serde(default = "default_name_column_width")]
+    pub name_column_width: f32,
 }
 
 impl Default for PaneColumnConfig {
@@ -152,6 +160,7 @@ impl Default for PaneColumnConfig {
         Self {
             visible_columns: ColumnKind::DEFAULT_VISIBLE.to_vec(),
             column_widths: HashMap::new(),
+            name_column_width: DEFAULT_NAME_COLUMN_WIDTH,
         }
     }
 }
@@ -164,11 +173,28 @@ fn safe_col_width(v: f32, fallback: f32) -> f32 {
     }
 }
 
+fn safe_name_col_width(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(80.0, 960.0)
+    } else {
+        DEFAULT_NAME_COLUMN_WIDTH
+    }
+}
+
 impl PaneColumnConfig {
     pub fn clamp_widths(&mut self) {
+        self.name_column_width = safe_name_col_width(self.name_column_width);
         for (&col, w) in self.column_widths.iter_mut() {
             *w = safe_col_width(*w, col.default_width());
         }
+    }
+
+    pub fn name_width(&self) -> f32 {
+        safe_name_col_width(self.name_column_width)
+    }
+
+    pub fn set_name_width(&mut self, width: f32) {
+        self.name_column_width = safe_name_col_width(width);
     }
 
     pub fn is_column_visible(&self, col: ColumnKind) -> bool {
@@ -206,6 +232,7 @@ impl PaneColumnConfig {
     }
 
     pub fn reset_column_widths(&mut self) {
+        self.name_column_width = DEFAULT_NAME_COLUMN_WIDTH;
         self.column_widths.clear();
     }
 
@@ -397,6 +424,7 @@ impl AppConfig {
                 let mut legacy = PaneColumnConfig {
                     visible_columns: self.visible_columns.clone(),
                     column_widths: self.column_widths.clone(),
+                    name_column_width: DEFAULT_NAME_COLUMN_WIDTH,
                 };
                 legacy.clamp_widths();
                 self.left_columns = legacy.clone();
@@ -1345,7 +1373,21 @@ split_ratio = 0.35
                 .column_width(ColumnKind::Modified),
             420.0
         );
+        cfg.columns_mut(PaneId::SLOT_1).set_name_width(420.0);
+        assert_eq!(cfg.columns(PaneId::SLOT_1).name_width(), 420.0);
+        cfg.columns_mut(PaneId::SLOT_1).set_name_width(20.0);
+        assert_eq!(cfg.columns(PaneId::SLOT_1).name_width(), 80.0);
+        cfg.columns_mut(PaneId::SLOT_1).set_name_width(2000.0);
+        assert_eq!(cfg.columns(PaneId::SLOT_1).name_width(), 960.0);
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_2).name_width(),
+            DEFAULT_NAME_COLUMN_WIDTH
+        );
         cfg.columns_mut(PaneId::SLOT_1).reset_column_widths();
+        assert_eq!(
+            cfg.columns(PaneId::SLOT_1).name_width(),
+            DEFAULT_NAME_COLUMN_WIDTH
+        );
         assert_eq!(
             cfg.columns(PaneId::SLOT_1)
                 .column_width(ColumnKind::Modified),

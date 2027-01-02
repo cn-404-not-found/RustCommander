@@ -628,7 +628,8 @@ pub struct RustCommanderWorkspace {
     marquee: Option<MarqueeState>,
     marquee_finished_at: Option<Instant>,
     resizing_split: Option<(u32, SplitDir)>,
-    resizing_column: Option<(PaneId, ColumnKind, f32, f32)>,
+    /// `(pane, target_col, start_x, start_w)` where `None` is the `Name` column.
+    resizing_column: Option<(PaneId, Option<ColumnKind>, f32, f32)>,
     /// `(pane, col, start_x, active, target_insert_slot)` while dragging a column header.
     dragging_column: Option<(PaneId, ColumnKind, f32, bool, Option<usize>)>,
     pub(crate) pending_sync_filter: bool,
@@ -4731,12 +4732,15 @@ impl RustCommanderWorkspace {
         let locale = self.config.locale;
         let hit_mode = self.config.hit_test_mode;
         let pane_cols = self.config.columns(pane);
+        let name_col_w = pane_cols.name_width();
         let visible_cols: Vec<(ColumnKind, f32)> = pane_cols
             .visible_columns
             .iter()
             .copied()
             .map(|c| (c, pane_cols.column_width(c)))
             .collect();
+        let total_cols_w: f32 =
+            8.0 + name_col_w + 6.0 + visible_cols.iter().map(|(_, w)| w + 6.0).sum::<f32>() + 16.0;
         let show_ext_col = pane_cols.is_column_visible(ColumnKind::Extension);
         let row_h = self.config.row_height;
         let ui_fs = self.config.ui_font_size;
@@ -5705,6 +5709,7 @@ impl RustCommanderWorkspace {
                 SharedString::from(base)
             }
         };
+        let header_h = (list_fs + 11.0).max(24.0);
         let mut header = div()
             .id(SharedString::from(format!("hdr-{pane:?}")))
             .relative()
@@ -5712,7 +5717,7 @@ impl RustCommanderWorkspace {
             .flex_row()
             .items_center()
             .w_full()
-            .h(px((list_fs + 11.0).max(24.0)))
+            .h(px(header_h))
             .pl(px(8.0))
             .pr(px(16.0))
             .overflow_hidden()
@@ -5744,10 +5749,11 @@ impl RustCommanderWorkspace {
             .child(
                 div()
                     .id(SharedString::from(format!("hdr-name-{pane:?}")))
-                    .flex_1()
-                    .min_w(px(64.0))
+                    .when(is_drives_view, |d| d.flex_1().min_w(px(64.0)))
+                    .when(!is_drives_view, |d| d.w(px(name_col_w)).flex_shrink_0())
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .cursor_pointer()
                     .when(sort_spec.field == SortField::Name, |d| {
                         d.text_color(pal.text_primary)
@@ -5844,7 +5850,50 @@ impl RustCommanderWorkspace {
             let drag_from_idx = drag_col_state
                 .and_then(|(_, dc, _, _, _)| visible_cols.iter().position(|(c, _)| *c == dc));
             let drag_insert_slot = drag_col_state.and_then(|(_, _, _, _, slot)| slot);
-            let num_cols = visible_cols.len();
+            let is_name_rsz = self
+                .resizing_column
+                .is_some_and(|(rp, rc, _, _)| rp == pane && rc.is_none());
+            let show_insert_at_zero =
+                drag_insert_slot == Some(0) && drag_from_idx.is_some_and(|fi| fi != 0);
+
+            // Name column right resize divider (left-anchored: resizes ONLY Name).
+            header = header.child(
+                div()
+                    .id(SharedString::from(format!("hdr-rsz-{pane:?}-name")))
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_col_resize()
+                    .when(is_name_rsz, |d| d.bg(pal.accent))
+                    .hover(|s| s.bg(pal.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                            this.dismiss_context_menu();
+                            if ev.click_count >= 2 {
+                                this.config
+                                    .columns_mut(pane)
+                                    .set_name_width(rc_core::DEFAULT_NAME_COLUMN_WIDTH);
+                                this.resizing_column = None;
+                                this.persist_state();
+                            } else {
+                                this.dragging_column = None;
+                                this.resizing_column =
+                                    Some((pane, None, f32::from(ev.position.x), name_col_w));
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(if show_insert_at_zero {
+                        div().w(px(2.5)).h_full().bg(pal.accent)
+                    } else {
+                        div().w(px(1.0)).h(px(12.0)).bg(pal.border)
+                    }),
+            );
 
             for (col_idx, &(col, col_w)) in visible_cols.iter().enumerate() {
                 let sf = col.sort_field();
@@ -5852,48 +5901,11 @@ impl RustCommanderWorkspace {
                 let lbl = col_label(column_title(locale, col), sf);
                 let is_active_rsz = self
                     .resizing_column
-                    .is_some_and(|(rp, rc, _, _)| rp == pane && rc == col);
+                    .is_some_and(|(rp, rc, _, _)| rp == pane && rc == Some(col));
                 let is_dragged_col = drag_col_state.is_some_and(|(_, dc, _, _, _)| dc == col);
-                let show_insert_before = drag_insert_slot == Some(col_idx)
-                    && drag_from_idx.is_some_and(|fi| col_idx != fi && col_idx != fi + 1);
+                let show_insert_after = drag_insert_slot == Some(col_idx + 1)
+                    && drag_from_idx.is_some_and(|fi| col_idx + 1 != fi && col_idx + 1 != fi + 1);
                 header = header
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("hdr-rsz-{pane:?}-{col:?}")))
-                            .w(px(6.0))
-                            .h_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_col_resize()
-                            .when(is_active_rsz, |d| d.bg(pal.accent))
-                            .hover(|s| s.bg(pal.accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
-                                    this.dismiss_context_menu();
-                                    if ev.click_count >= 2 {
-                                        this.config
-                                            .columns_mut(pane)
-                                            .set_column_width(col, col.default_width());
-                                        this.resizing_column = None;
-                                        this.persist_state();
-                                    } else {
-                                        this.dragging_column = None;
-                                        this.resizing_column =
-                                            Some((pane, col, f32::from(ev.position.x), col_w));
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if show_insert_before {
-                                div().w(px(2.5)).h_full().bg(pal.accent)
-                            } else {
-                                div().w(px(1.0)).h(px(12.0)).bg(pal.border)
-                            }),
-                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("hdr-{pane:?}-{col:?}")))
@@ -5924,21 +5936,50 @@ impl RustCommanderWorkspace {
                                 }),
                             )
                             .child(lbl),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("hdr-rsz-{pane:?}-{col:?}")))
+                            .w(px(6.0))
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_col_resize()
+                            .when(is_active_rsz, |d| d.bg(pal.accent))
+                            .hover(|s| s.bg(pal.accent))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _w, cx| {
+                                    this.dismiss_context_menu();
+                                    if ev.click_count >= 2 {
+                                        this.config
+                                            .columns_mut(pane)
+                                            .set_column_width(col, col.default_width());
+                                        this.resizing_column = None;
+                                        this.persist_state();
+                                    } else {
+                                        this.dragging_column = None;
+                                        this.resizing_column = Some((
+                                            pane,
+                                            Some(col),
+                                            f32::from(ev.position.x),
+                                            col_w,
+                                        ));
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if show_insert_after {
+                                div().w(px(2.5)).h_full().bg(pal.accent)
+                            } else {
+                                div().w(px(1.0)).h(px(12.0)).bg(pal.border)
+                            }),
                     );
             }
-            if drag_insert_slot == Some(num_cols)
-                && drag_from_idx.is_some_and(|fi| fi + 1 != num_cols)
-            {
-                header = header.child(
-                    div()
-                        .absolute()
-                        .right(px(14.0))
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.5))
-                        .bg(pal.accent),
-                );
-            }
+            header = header.child(div().flex_1().min_w(px(0.0)));
         }
 
         // Virtualized file list (+1 row for `..` and 2 scrollable trailing blank rows in folder views)
@@ -6462,8 +6503,8 @@ impl RustCommanderWorkspace {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .flex_1()
-                        .min_w(px(64.0))
+                        .when(is_drives_view, |d| d.flex_1().min_w(px(64.0)))
+                        .when(!is_drives_view, |d| d.w(px(name_col_w)).flex_shrink_0())
                         .overflow_hidden()
                         .child(name_zone)
                         .child(trailing_zone);
@@ -6666,6 +6707,7 @@ impl RustCommanderWorkspace {
                                     .child(SharedString::from(mod_str)),
                             );
                     } else {
+                        row_div = row_div.child(div().w(px(6.0)).flex_shrink_0());
                         for &(col, col_w) in &row_cols {
                             let (cell_text, is_right, color) = match col {
                                 ColumnKind::Extension => (ext_str.clone(), false, meta_text_color),
@@ -6701,20 +6743,23 @@ impl RustCommanderWorkspace {
                                 | ColumnKind::ParentPath => (list_fs - 1.5).max(10.0),
                                 _ => (list_fs - 1.0).max(10.0),
                             };
-                            row_div = row_div.child(div().w(px(6.0)).flex_shrink_0()).child(
-                                div()
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .w(px(col_w))
-                                    .when(is_right, |d| d.text_right().pr(px(4.0)))
-                                    .when(!is_right, |d| d.pl(px(4.0)))
-                                    .text_size(px(fs))
-                                    .text_color(color)
-                                    .child(SharedString::from(cell_text)),
-                            );
+                            row_div = row_div
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .w(px(col_w))
+                                        .when(is_right, |d| d.text_right().pr(px(4.0)))
+                                        .when(!is_right, |d| d.pl(px(4.0)))
+                                        .text_size(px(fs))
+                                        .text_color(color)
+                                        .child(SharedString::from(cell_text)),
+                                )
+                                .child(div().w(px(6.0)).flex_shrink_0());
                         }
+                        row_div = row_div.child(div().flex_1().min_w(px(0.0)));
                     }
 
                     rows.push(row_div.into_any_element());
@@ -6887,7 +6932,7 @@ impl RustCommanderWorkspace {
             )
         });
 
-        let list_wrap = div()
+        let inner_list_wrap = div()
             .relative()
             .flex()
             .flex_col()
@@ -6897,11 +6942,53 @@ impl RustCommanderWorkspace {
             .overflow_hidden()
             .child(list_area)
             .child(bounds_probe)
-            .when_some(marquee_overlay, |d, m| d.child(m))
+            .when_some(marquee_overlay, |d, m| d.child(m));
+
+        // Share one horizontal scroll container between header and rows so they stay
+        // pixel-aligned while scrolling; pin the vertical scrollbar to the pane edge.
+        let list_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
             .child(
-                Scrollbar::vertical(&scroll_handle)
-                    .id(SharedString::from(format!("vscroll-{pane:?}")))
-                    .mode(ScrollbarMode::Always),
+                div()
+                    .id(SharedString::from(format!("tbl-xscroll-{pane:?}")))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .w_full()
+                    .when(!is_drives_view, |d| d.overflow_x_scroll())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .when(!is_drives_view, |d| d.min_w(px(total_cols_w)))
+                            .child(header)
+                            .child(inner_list_wrap),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(header_h))
+                    .bottom_0()
+                    .right_0()
+                    .w(px(16.0))
+                    .child(
+                        Scrollbar::vertical(&scroll_handle)
+                            .id(SharedString::from(format!("vscroll-{pane:?}")))
+                            .mode(ScrollbarMode::Always),
+                    ),
             );
 
         div()
@@ -6955,7 +7042,6 @@ impl RustCommanderWorkspace {
             )
             .child(tab_bar)
             .child(bread)
-            .child(header)
             .child(list_wrap)
             .when_some(error_text, |d, err| {
                 d.child(
@@ -8094,7 +8180,7 @@ impl Render for RustCommanderWorkspace {
                     cx.notify();
                     return;
                 }
-                if let Some((pane, col, start_x, start_w)) = this.resizing_column {
+                if let Some((pane, col_opt, start_x, start_w)) = this.resizing_column {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.resizing_column = None;
                         this.persist_state();
@@ -8102,9 +8188,13 @@ impl Render for RustCommanderWorkspace {
                         return;
                     }
                     let dx = f32::from(ev.position.x) - start_x;
-                    this.config
-                        .columns_mut(pane)
-                        .set_column_width(col, start_w - dx);
+                    match col_opt {
+                        None => this.config.columns_mut(pane).set_name_width(start_w + dx),
+                        Some(col) => this
+                            .config
+                            .columns_mut(pane)
+                            .set_column_width(col, start_w + dx),
+                    }
                     cx.notify();
                     return;
                 }
